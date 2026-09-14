@@ -29,8 +29,13 @@ final notificationSchedulerProvider = Provider<void>((ref) {
   };
 
   // Fire-and-forget: a sync failure shouldn't block app startup or
-  // navigation, so this intentionally isn't awaited here.
+  // navigation, so this intentionally isn't awaited here. Failures
+  // are still reported via NotificationService.logNotificationError,
+  // which (unlike a previous version of that method) logs in release
+  // builds too rather than only in debug mode — so a permission or
+  // scheduling problem is now visible instead of silently dropping
+  // every reminder.
   NotificationService.instance
       .syncSchedule(entries: entries, subjectsById: subjectsById)
-      .catchError(logNotificationError);
+      .catchError(NotificationService.instance.logNotificationError);
 });
