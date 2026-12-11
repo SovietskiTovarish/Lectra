@@ -1,430 +1,487 @@
 import 'dart:developer' as developer;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
-import 'package:lectra/features/subjects/model.dart';
+import 'package:lectra/features/notifications/notification_background.dart';
+import 'package:lectra/features/notifications/notification_constants.dart';
+import 'package:lectra/features/notifications/reminder_planner.dart';
 import 'package:lectra/features/timetable/model.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest_all.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
 
-/// Which of the four reminders a scheduled notification represents,
-/// relative to a single class occurrence.
-enum ClassReminderType {
-  /// 5 minutes before the class starts.
-  before,
+/// What the user has currently allowed, for the Settings screen.
+class ReminderPermissionState {
+  const ReminderPermissionState({
+    required this.notificationsEnabled,
+    required this.exactAlarmsAllowed,
+  });
 
-  /// 5 minutes after the class starts.
-  duringStart,
+  /// Notifications are allowed for the app (Android 13+ runtime
+  /// permission, or the per-app switch on older versions).
+  final bool notificationsEnabled;
 
-  /// 5 minutes after the class ends — first "mark attendance" nudge.
-  afterEnd,
-
-  /// A follow-up nudge a few hours after the class ended, only
-  /// meaningful if attendance still hasn't been marked. This is
-  /// scheduled unconditionally along with the others, but is
-  /// proactively cancelled by [NotificationService.cancelFollowUpsFor]
-  /// as soon as the user marks attendance for that occurrence — see
-  /// that method's doc comment for why it works this way instead of
-  /// checking a condition at fire-time.
-  followUp,
+  /// Reminders can fire at the exact minute. If false they still
+  /// arrive, but Android may delay them by a few minutes.
+  final bool exactAlarmsAllowed;
 }
 
-extension on ClassReminderType {
-  int get typeIndex => switch (this) {
-        ClassReminderType.before => 0,
-        ClassReminderType.duringStart => 1,
-        ClassReminderType.afterEnd => 2,
-        ClassReminderType.followUp => 3,
-      };
-}
-
-/// Wraps `flutter_local_notifications` to schedule the four
-/// class-reminder notifications the app sends around every lecture
-/// occurrence:
+/// Schedules and manages the two class reminders:
 ///
-///  1. 5 minutes before the class starts.
-///  2. 5 minutes after the class starts.
-///  3. 5 minutes after the class ends (first attendance nudge).
-///  4. [followUpDelay] after the class ends, if attendance is still
-///     unmarked by then.
+///  1. 5 minutes **before** a class starts (informational).
+///  2. 5 minutes **after** a class ends, with Present / Absent /
+///     Cancelled buttons that record attendance without opening the
+///     app (handled by [reminderActionBackgroundHandler]).
 ///
-/// Local notifications can't run app logic at fire-time to check "is
-/// attendance marked yet?" — there's no hook for that without a
-/// background isolate. Instead, all four are scheduled up front for
-/// every upcoming occurrence in the next [lookaheadDays] days, using
-/// notification IDs that are deterministic functions of
-/// (lecture slot id, occurrence date, reminder type). As soon as the
-/// user marks attendance for a given subject/date,
-/// [cancelFollowUpsFor] cancels *only* that occurrence's follow-up
-/// notification by recomputing the same ID — leaving the reminder
-/// scheduled for every other (still-unmarked) occurrence untouched.
+/// What to schedule is decided by [planReminders]; this class only
+/// talks to the platform.
 class NotificationService {
   NotificationService._();
 
   static final NotificationService instance = NotificationService._();
 
-  static const String _channelId = 'class_reminders';
-  static const String _channelName = 'Class reminders';
-  static const String _channelDescription =
-      'Reminders before, during, and after your scheduled classes.';
+  /// Native channel in `MainActivity.kt` for opening system settings
+  /// screens that `flutter_local_notifications` can't open itself.
+  static const MethodChannel _settingsChannel =
+      MethodChannel('lectra/system_settings');
 
-  /// How far ahead to keep notifications scheduled. Re-synced every
-  /// time the schedule changes or the app starts, so this is really
-  /// just "how much buffer to keep queued" rather than a hard limit.
-  static const int lookaheadDays = 14;
-
-  /// How long after a class ends to send the "did you forget to mark
-  /// attendance?" follow-up, if it's still unmarked by then.
-  static const Duration followUpDelay = Duration(hours: 3);
+  static const String _askedForPermissionKey =
+      'notifications.asked_for_permission';
 
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
 
   bool _initialized = false;
+  bool _canScheduleExact = true;
+  DateTime? _lastSyncAt;
 
-  /// Whether exact-time alarm scheduling is actually available.
-  ///
-  /// On Android 12+ this requires a separate, user-grantable
-  /// permission (`SCHEDULE_EXACT_ALARM`/`USE_EXACT_ALARM`). If it's
-  /// not granted, asking `flutter_local_notifications` to schedule
-  /// with [AndroidScheduleMode.exactAllowWhileIdle] anyway throws at
-  /// schedule time. We check the actual grant result up front and
-  /// fall back to inexact scheduling instead of crashing/silently
-  /// dropping every reminder — a class reminder a few minutes off is
-  /// far better than no reminder at all.
-  bool _canScheduleExact = false;
+  /// Syncs are queued so two quick schedule changes can never
+  /// interleave their cancel/re-schedule steps.
+  Future<void> _syncQueue = Future<void>.value();
 
-  /// Convenience for logging scheduling failures without crashing the
-  /// app — a missed reminder shouldn't take down the UI.
+  /// Called with a subject id when the user taps the body of a
+  /// reminder. A plain callback (set from `lib/app.dart`) rather than
+  /// navigating from here, because the router imports screens that
+  /// import the attendance controller, which imports this service.
+  void Function(int subjectId)? onTapSubject;
+  int? _pendingTapSubjectId;
+
   void logNotificationError(Object error, StackTrace stackTrace) {
     developer.log(
       'NotificationService error',
       name: 'NotificationService',
       error: error,
       stackTrace: stackTrace,
-      level: 1000, // SEVERE
+      level: 1000,
     );
-
-    // developer.log is safe to call in release builds too (it feeds
-    // into `flutter logs`/DevTools/crash-reporting hooks rather than
-    // stdout), unlike debugPrint which is stripped in profile/release
-    // builds. Gating this behind kDebugMode — as a previous version
-    // of this method did — meant every scheduling failure in a
-    // released APK (which is how this app ships) vanished with zero
-    // trace, so a permission problem could silently zero out every
-    // reminder with no way to diagnose it after the fact.
     if (kDebugMode) {
       debugPrint('NotificationService error: $error\n$stackTrace');
     }
   }
 
-  /// Called with a subject id when the user taps a class-reminder
-  /// notification. Deliberately a plain callback rather than this
-  /// service importing `AppRouter` directly and navigating itself:
-  /// `AppRouter` pulls in `SubjectDetailScreen`, which pulls in the
-  /// attendance controller, which needs to call into this very
-  /// service to cancel follow-up reminders — importing the router
-  /// from here would close that into an import cycle. Set from
-  /// [lib/app.dart], which already sits above both.
-  void Function(int subjectId)? onTapSubject;
+  // ---------------------------------------------------------------
+  // Setup
+  // ---------------------------------------------------------------
 
-  /// Fixed reference date used to derive compact, stable per-day
-  /// integers for notification IDs. Any fixed date works; this one
-  /// just keeps the resulting numbers small.
-  static final DateTime _idEpoch = DateTime(2024, 1, 1);
-
+  /// Prepares the plugin and notification channels. Deliberately does
+  /// **not** ask for permission: that is requested from the UI after
+  /// the first frame (see [requestPermissionOnFirstRun]), where the
+  /// system dialog can actually be shown. Never throws, so a platform
+  /// problem can't prevent the app from starting.
   Future<void> initialize() async {
     if (_initialized) return;
 
-    tz_data.initializeTimeZones();
-    await _configureLocalTimeZone();
-
-    const androidSettings =
-        AndroidInitializationSettings('@mipmap/ic_launcher');
-    const iosSettings = DarwinInitializationSettings(
-      requestAlertPermission: false,
-      requestBadgePermission: false,
-      requestSoundPermission: false,
-    );
-
-    await _plugin.initialize(
-      settings: const InitializationSettings(
-        android: androidSettings,
-        iOS: iosSettings,
-      ),
-      onDidReceiveNotificationResponse: _onNotificationTapped,
-    );
-
-    const androidChannel = AndroidNotificationChannel(
-      _channelId,
-      _channelName,
-      description: _channelDescription,
-      importance: Importance.high,
-    );
-    final androidPlugin = _plugin.resolvePlatformSpecificImplementation
-        AndroidFlutterLocalNotificationsPlugin>();
-    await androidPlugin?.createNotificationChannel(androidChannel);
-
-    await _requestPermissions();
-
-    _initialized = true;
-  }
-
-  /// Reads the device's actual IANA timezone name and points the
-  /// `timezone` package's notion of "local" at it.
-  ///
-  /// Without this, `tz.local` defaults to UTC, and every
-  /// [tz.TZDateTime.from] call below silently treats a wall-clock
-  /// time like "2:00 PM" as 2:00 PM *UTC* rather than 2:00 PM in the
-  /// device's real timezone — shifting every reminder by the local
-  /// UTC offset (multiple hours for most users) instead of firing at
-  /// the intended time.
-  Future<void> _configureLocalTimeZone() async {
     try {
-      final locationName = await FlutterTimezone.getLocalTimezone();
-      tz.setLocalLocation(tz.getLocation(locationName));
+      tz_data.initializeTimeZones();
+      await _configureLocalTimeZone();
+
+      await _plugin.initialize(
+        settings: const InitializationSettings(
+          android: AndroidInitializationSettings(ReminderChannels.smallIcon),
+          iOS: DarwinInitializationSettings(
+            requestAlertPermission: false,
+            requestBadgePermission: false,
+            requestSoundPermission: false,
+          ),
+        ),
+        onDidReceiveNotificationResponse: _onNotificationResponse,
+        onDidReceiveBackgroundNotificationResponse:
+            reminderActionBackgroundHandler,
+      );
+
+      final android = _android;
+      await android?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          ReminderChannels.remindersId,
+          ReminderChannels.remindersName,
+          description: ReminderChannels.remindersDescription,
+          importance: Importance.high,
+        ),
+      );
+      await android?.createNotificationChannel(
+        const AndroidNotificationChannel(
+          ReminderChannels.confirmationsId,
+          ReminderChannels.confirmationsName,
+          description: ReminderChannels.confirmationsDescription,
+          importance: Importance.low,
+        ),
+      );
+
+      _initialized = true;
     } catch (error, stackTrace) {
-      // If the platform lookup fails for some reason, fall back to
-      // UTC rather than crashing initialization — reminders will be
-      // off by the device's UTC offset, but the app still functions
-      // and this is logged so it's visible instead of silent.
       logNotificationError(error, stackTrace);
     }
   }
 
-  Future<void> _requestPermissions() async {
-    final androidPlugin = _plugin.resolvePlatformSpecificImplementation
-        AndroidFlutterLocalNotificationsPlugin>();
+  AndroidFlutterLocalNotificationsPlugin? get _android =>
+      _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
 
-    final notificationsGranted =
-        await androidPlugin?.requestNotificationsPermission();
-    if (notificationsGranted == false) {
-      logNotificationError(
-        StateError(
-          'POST_NOTIFICATIONS permission denied — class reminders will '
-          'not be shown until the user enables notifications for this '
-          'app in system settings.',
-        ),
-        StackTrace.current,
-      );
+  IOSFlutterLocalNotificationsPlugin? get _ios =>
+      _plugin.resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin>();
+
+  /// Points the `timezone` package at the device's real timezone.
+  /// Without this `tz.local` is UTC and every reminder would fire
+  /// shifted by the device's UTC offset.
+  Future<void> _configureLocalTimeZone() async {
+    try {
+      final name = await FlutterTimezone.getLocalTimezone();
+      tz.setLocalLocation(tz.getLocation(name));
+      return;
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
     }
 
-    // Exact-time scheduling on Android 12+ needs this separate
-    // permission; without it, `zonedSchedule` throws instead of
-    // silently degrading, so we record whether it was actually
-    // granted and use that to choose a schedule mode below rather
-    // than assuming success.
-    final exactAlarmsGranted =
-        await androidPlugin?.requestExactAlarmsPermission();
-    _canScheduleExact = exactAlarmsGranted ?? false;
-    if (!_canScheduleExact) {
-      logNotificationError(
-        StateError(
-          'Exact alarm permission not granted — falling back to '
-          'inexact scheduling, so class reminders may arrive a little '
-          'early or late.',
-        ),
-        StackTrace.current,
-      );
-    }
-
-    final iosPlugin = _plugin.resolvePlatformSpecificImplementation
-        IOSFlutterLocalNotificationsPlugin>();
-    final iosGranted = await iosPlugin?.requestPermissions(
-      alert: true,
-      badge: true,
-      sound: true,
-    );
-    if (iosGranted == false) {
-      logNotificationError(
-        StateError(
-          'iOS notification permission denied — class reminders will '
-          'not be shown until the user enables notifications for this '
-          'app in Settings.',
-        ),
-        StackTrace.current,
-      );
-    }
-  }
-
-  static void _onNotificationTapped(NotificationResponse response) {
-    final subjectId = int.tryParse(response.payload ?? '');
-    if (subjectId == null) return;
-    instance.onTapSubject?.call(subjectId);
-  }
-
-  /// Recomputes every upcoming occurrence for [entries] over the next
-  /// [lookaheadDays] and (re)schedules all four reminders for each
-  /// one. Cancels everything first, so this is safe to call any time
-  /// the schedule, a subject, or a subject's color/name changes — it
-  /// never leaves stale reminders behind for removed classes.
-  ///
-  /// Each occurrence's scheduling is individually try/caught: if one
-  /// occurrence fails (e.g. a transient platform error), the rest of
-  /// the sync still proceeds instead of aborting partway through and
-  /// leaving everything after the failure point unscheduled — since
-  /// `cancelAll()` has already run, an uncaught exception here would
-  /// otherwise wipe existing reminders without replacing them.
-  Future<void> syncSchedule({
-    required List<TimetableEntryItem> entries,
-    required Map<int, SubjectItem> subjectsById,
-  }) async {
-    if (!_initialized) return;
-
-    await _plugin.cancelAll();
-
+    // Fallback: pick any known zone with the device's current UTC
+    // offset, which is far closer to right than UTC.
     final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-
-    for (final entry in entries) {
-      for (var offset = 0; offset < lookaheadDays; offset++) {
-        final occurrenceDay = today.add(Duration(days: offset));
-        if (occurrenceDay.weekday != entry.dayOfWeek) continue;
-
-        final subject = subjectsById[entry.subjectId];
-        final subjectName = subject?.displayName ?? entry.subjectName;
-
-        final startTime = _atMinutes(occurrenceDay, entry.startMinutes);
-        final endTime = _atMinutes(occurrenceDay, entry.endMinutes);
-
-        try {
-          await _scheduleIfFuture(
-            type: ClassReminderType.before,
-            entry: entry,
-            occurrenceDay: occurrenceDay,
-            fireAt: startTime.subtract(const Duration(minutes: 5)),
-            now: now,
-            title: 'Upcoming class',
-            body: '$subjectName starts in 5 minutes'
-                '${entry.room.isNotEmpty ? ' • ${entry.room}' : ''}.',
-          );
-
-          await _scheduleIfFuture(
-            type: ClassReminderType.duringStart,
-            entry: entry,
-            occurrenceDay: occurrenceDay,
-            fireAt: startTime.add(const Duration(minutes: 5)),
-            now: now,
-            title: '$subjectName has started',
-            body: "Hope it's going well — don't forget to mark "
-                'attendance once it wraps up.',
-          );
-
-          await _scheduleIfFuture(
-            type: ClassReminderType.afterEnd,
-            entry: entry,
-            occurrenceDay: occurrenceDay,
-            fireAt: endTime.add(const Duration(minutes: 5)),
-            now: now,
-            title: 'Mark your attendance',
-            body: '$subjectName just ended — tap to mark whether you '
-                'attended.',
-          );
-
-          await _scheduleIfFuture(
-            type: ClassReminderType.followUp,
-            entry: entry,
-            occurrenceDay: occurrenceDay,
-            fireAt: endTime.add(followUpDelay),
-            now: now,
-            title: "Still haven't marked attendance?",
-            body: "You haven't marked attendance for $subjectName today "
-                'yet — tap to do it now.',
-          );
-        } catch (error, stackTrace) {
-          logNotificationError(error, stackTrace);
-          // Continue with the next occurrence/entry rather than
-          // letting one failure cut the whole sync short.
-        }
+    final offsetMs = now.timeZoneOffset.inMilliseconds;
+    final nowMs = now.millisecondsSinceEpoch;
+    for (final location in tz.timeZoneDatabase.locations.values) {
+      if (location.timeZone(nowMs).offset == offsetMs) {
+        tz.setLocalLocation(location);
+        return;
       }
     }
   }
 
-  Future<void> _scheduleIfFuture({
-    required ClassReminderType type,
-    required TimetableEntryItem entry,
-    required DateTime occurrenceDay,
-    required DateTime fireAt,
-    required DateTime now,
-    required String title,
-    required String body,
-  }) async {
-    if (!fireAt.isAfter(now)) return;
+  // ---------------------------------------------------------------
+  // Permissions
+  // ---------------------------------------------------------------
 
-    final id = _notificationId(
-      slotId: entry.id,
-      occurrenceDay: occurrenceDay,
-      type: type,
-    );
+  Future<ReminderPermissionState> permissionState() async {
+    if (!_initialized) {
+      return const ReminderPermissionState(
+        notificationsEnabled: false,
+        exactAlarmsAllowed: false,
+      );
+    }
+    try {
+      final android = _android;
+      if (android != null) {
+        return ReminderPermissionState(
+          notificationsEnabled: await android.areNotificationsEnabled() ?? false,
+          exactAlarmsAllowed:
+              await android.canScheduleExactNotifications() ?? false,
+        );
+      }
+      final options = await _ios?.checkPermissions();
+      return ReminderPermissionState(
+        notificationsEnabled: options?.isEnabled ?? false,
+        exactAlarmsAllowed: true,
+      );
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
+      return const ReminderPermissionState(
+        notificationsEnabled: false,
+        exactAlarmsAllowed: false,
+      );
+    }
+  }
 
-    await _plugin.zonedSchedule(
-      id: id,
-      title: title,
-      body: body,
-      scheduledDate: tz.TZDateTime.from(fireAt, tz.local),
-      notificationDetails: const NotificationDetails(
-        android: AndroidNotificationDetails(
-          _channelId,
-          _channelName,
-          channelDescription: _channelDescription,
-          importance: Importance.high,
-          priority: Priority.high,
-        ),
-        iOS: DarwinNotificationDetails(),
-      ),
-      // Only ask for exact timing if the permission for it was
-      // actually granted (see [_requestPermissions]); otherwise this
-      // call throws on Android 12+ instead of scheduling anything.
-      // Inexact scheduling still fires — just with a small,
-      // OS-determined delay — which is far better than nothing.
+  /// Asks for notification permission once per install, as soon as the
+  /// UI is on screen. Returns true if the user's answer changed what
+  /// is allowed, so the caller knows to re-sync the schedule.
+  ///
+  /// Android 13+ shows a system dialog; older versions already have
+  /// notifications on, so nothing is shown. After the user has denied
+  /// the dialog twice Android stops showing it, which is why Settings
+  /// offers [enableNotifications] as a way back.
+  Future<bool> requestPermissionOnFirstRun() async {
+    if (!_initialized) return false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool(_askedForPermissionKey) ?? false) return false;
+
+      final before = (await permissionState()).notificationsEnabled;
+      if (!before) await _requestNotificationPermission();
+      await prefs.setBool(_askedForPermissionKey, true);
+
+      final after = (await permissionState()).notificationsEnabled;
+      return after != before;
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
+      return false;
+    }
+  }
+
+  /// Settings "Enable" button: tries the system dialog first and, if
+  /// Android won't show it (denied before), opens the app's system
+  /// notification settings so the user can switch it on there.
+  Future<void> enableNotifications() async {
+    if (!_initialized) return;
+    try {
+      await _requestNotificationPermission();
+      final state = await permissionState();
+      if (!state.notificationsEnabled) {
+        await openNotificationSettings();
+      }
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
+    }
+  }
+
+  /// Opens the "Alarms & reminders" screen so reminders can fire on
+  /// the exact minute.
+  Future<void> requestExactAlarmPermission() async {
+    try {
+      await _android?.requestExactAlarmsPermission();
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
+    }
+  }
+
+  Future<void> openNotificationSettings() async {
+    try {
+      await _settingsChannel.invokeMethod<bool>('openNotificationSettings');
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
+    }
+  }
+
+  Future<bool> _requestNotificationPermission() async {
+    final android = _android;
+    if (android != null) {
+      return await android.requestNotificationsPermission() ?? false;
+    }
+    return await _ios?.requestPermissions(
+          alert: true,
+          badge: true,
+          sound: true,
+        ) ??
+        false;
+  }
+
+  // ---------------------------------------------------------------
+  // Taps
+  // ---------------------------------------------------------------
+
+  /// Runs when the *body* of a reminder is tapped while the app
+  /// process is alive. (Taps on the action buttons go to
+  /// [reminderActionBackgroundHandler] instead.)
+  static void _onNotificationResponse(NotificationResponse response) {
+    final payload = ReminderPayload.tryParse(response.payload);
+    if (payload == null || payload.isTest || payload.subjectId < 0) return;
+    instance._openSubject(payload.subjectId);
+  }
+
+  void _openSubject(int subjectId) {
+    final callback = onTapSubject;
+    if (callback != null) {
+      callback(subjectId);
+    } else {
+      // The UI isn't ready yet (cold start); app.dart collects it.
+      _pendingTapSubjectId = subjectId;
+    }
+  }
+
+  /// Subject to open because a reminder launched the app from a
+  /// terminated state, if any. Consumed once.
+  Future<int?> takeLaunchSubjectId() async {
+    final pending = _pendingTapSubjectId;
+    if (pending != null) {
+      _pendingTapSubjectId = null;
+      return pending;
+    }
+    if (!_initialized) return null;
+    try {
+      final details = await _plugin.getNotificationAppLaunchDetails();
+      if (details?.didNotificationLaunchApp != true) return null;
+      final payload =
+          ReminderPayload.tryParse(details?.notificationResponse?.payload);
+      if (payload == null || payload.isTest || payload.subjectId < 0) {
+        return null;
+      }
+      return payload.subjectId;
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // Scheduling
+  // ---------------------------------------------------------------
+
+  /// True when the queued reminders are old enough that the app
+  /// should rebuild them (keeps the lookahead window rolling forward
+  /// if the app stays alive for a long time).
+  bool get isScheduleStale {
+    final last = _lastSyncAt;
+    return last == null ||
+        DateTime.now().difference(last) > const Duration(hours: 6);
+  }
+
+  /// Rebuilds the queue of pending reminders from [entries].
+  ///
+  /// [loadMarkedKeys] is called at the last moment (inside the queue)
+  /// so the "already marked" check sees fresh data. Pending reminders
+  /// are replaced; a reminder already sitting in the notification
+  /// shade is left alone.
+  Future<void> syncSchedule({
+    required List<TimetableEntryItem> entries,
+    required Map<int, String> subjectNames,
+    required Future<Set<String>> Function() loadMarkedKeys,
+  }) {
+    final job = _syncQueue.then((_) async {
+      if (!_initialized) return;
+
+      final markedKeys = await loadMarkedKeys();
+      final reminders = planReminders(
+        entries: entries,
+        subjectNames: subjectNames,
+        markedKeys: markedKeys,
+        now: DateTime.now(),
+      );
+
+      // Exact timing needs a permission the user can revoke, and
+      // asking for it when it's missing throws — so check right now
+      // and fall back to "inexact" (a few minutes' slack) instead of
+      // dropping every reminder.
+      _canScheduleExact =
+          await _android?.canScheduleExactNotifications() ?? true;
+
+      // Only pending alarms: `cancelAll()` would also dismiss an
+      // attendance prompt the user hasn't answered yet.
+      await _plugin.cancelAllPendingNotifications();
+
+      for (final reminder in reminders) {
+        try {
+          await _schedule(reminder);
+        } catch (error, stackTrace) {
+          // One bad reminder must not stop the rest being scheduled.
+          logNotificationError(error, stackTrace);
+        }
+      }
+      _lastSyncAt = DateTime.now();
+    }).catchError((Object error, StackTrace stackTrace) {
+      logNotificationError(error, stackTrace);
+    });
+    _syncQueue = job;
+    return job;
+  }
+
+  Future<void> _schedule(PlannedReminder reminder) {
+    final isAttendancePrompt = reminder.type == ReminderType.afterEnd;
+
+    return _plugin.zonedSchedule(
+      id: reminder.id,
+      title: reminder.title,
+      body: reminder.body,
+      scheduledDate: tz.TZDateTime.from(reminder.fireAt, tz.local),
+      notificationDetails: _detailsFor(withActions: isAttendancePrompt),
       androidScheduleMode: _canScheduleExact
           ? AndroidScheduleMode.exactAllowWhileIdle
           : AndroidScheduleMode.inexactAllowWhileIdle,
-      payload: '${entry.subjectId}',
+      payload: reminder.payload,
     );
   }
 
-  /// Cancels only the [ClassReminderType.followUp] reminder for the
-  /// given subject's occurrence(s) on [date] — called right after the
-  /// user marks attendance so they don't get nagged about a class
-  /// they've already checked in for. Any other occurrence (past or
-  /// future, marked or not) is untouched.
-  Future<void> cancelFollowUpsFor({
+  NotificationDetails _detailsFor({required bool withActions}) {
+    return NotificationDetails(
+      android: AndroidNotificationDetails(
+        ReminderChannels.remindersId,
+        ReminderChannels.remindersName,
+        channelDescription: ReminderChannels.remindersDescription,
+        icon: ReminderChannels.smallIcon,
+        importance: Importance.high,
+        priority: Priority.high,
+        category: AndroidNotificationCategory.reminder,
+        actions: withActions
+            ? const <AndroidNotificationAction>[
+                // showsUserInterface: false => the app does not open;
+                // the press is handled in the background isolate.
+                AndroidNotificationAction(
+                  ReminderActions.markPresent,
+                  'Present',
+                  showsUserInterface: false,
+                  cancelNotification: true,
+                ),
+                AndroidNotificationAction(
+                  ReminderActions.markAbsent,
+                  'Absent',
+                  showsUserInterface: false,
+                  cancelNotification: true,
+                ),
+                AndroidNotificationAction(
+                  ReminderActions.markCancelled,
+                  'Cancelled',
+                  showsUserInterface: false,
+                  cancelNotification: true,
+                ),
+              ]
+            : null,
+      ),
+      iOS: const DarwinNotificationDetails(),
+    );
+  }
+
+  /// Removes the pending (and any on-screen) attendance prompt for a
+  /// subject's classes on [date]. Called right after attendance is
+  /// marked inside the app so the user isn't asked again.
+  Future<void> cancelAttendancePromptsFor({
     required int subjectId,
     required DateTime date,
     required List<TimetableEntryItem> entries,
   }) async {
     if (!_initialized) return;
-
-    final occurrenceDay = DateTime(date.year, date.month, date.day);
-    final matchingSlots = entries.where(
-      (e) => e.subjectId == subjectId && e.dayOfWeek == occurrenceDay.weekday,
-    );
-
-    for (final entry in matchingSlots) {
-      final id = _notificationId(
-        slotId: entry.id,
-        occurrenceDay: occurrenceDay,
-        type: ClassReminderType.followUp,
-      );
-      await _plugin.cancel(id: id);
+    final day = DateTime(date.year, date.month, date.day);
+    try {
+      for (final entry in entries) {
+        if (entry.subjectId != subjectId || entry.dayOfWeek != day.weekday) {
+          continue;
+        }
+        await _plugin.cancel(
+          id: reminderNotificationId(
+            slotId: entry.id,
+            day: day,
+            type: ReminderType.afterEnd,
+          ),
+        );
+      }
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
     }
   }
 
-  DateTime _atMinutes(DateTime day, int minutes) {
-    return DateTime(day.year, day.month, day.day, minutes ~/ 60, minutes % 60);
-  }
-
-  /// Deterministic notification ID for one (lecture slot, occurrence
-  /// date, reminder type) triple. Kept well within the platform's
-  /// 32-bit notification ID range for any realistic slot count.
-  int _notificationId({
-    required int slotId,
-    required DateTime occurrenceDay,
-    required ClassReminderType type,
-  }) {
-    final epochDay = occurrenceDay.difference(_idEpoch).inDays;
-    return slotId * 1000000 + epochDay * 10 + type.typeIndex;
+  /// Shows an attendance prompt immediately, with working buttons that
+  /// record nothing. Lets the user check permissions and the buttons
+  /// without waiting for a real class.
+  Future<void> showTestReminder() async {
+    if (!_initialized) return;
+    try {
+      await _plugin.show(
+        id: 999999999,
+        title: 'Did you attend Test Class?',
+        body: 'Try the buttons below — nothing will be recorded.',
+        notificationDetails: _detailsFor(withActions: true),
+        payload: const ReminderPayload.test().encode(),
+      );
+    } catch (error, stackTrace) {
+      logNotificationError(error, stackTrace);
+    }
   }
 }

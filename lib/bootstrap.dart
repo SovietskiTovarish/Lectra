@@ -11,11 +11,10 @@ import 'package:lectra/features/notifications/notification_service.dart';
 Future<void> bootstrap() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Requests notification permissions and sets up the Android
-  // notification channel before the app's first frame, so the
-  // notificationSchedulerProvider (activated from LectraApp) can
-  // schedule class reminders as soon as subjects/timetable data
-  // loads.
+  // Sets up the notification plugin, timezone and channels. This does
+  // NOT ask for permission: the system dialog is requested from
+  // LectraApp after the first frame, where it can actually be shown.
+  // initialize() never throws, so it can't stop the app launching.
   await NotificationService.instance.initialize();
 
   // Initializes the Google Mobile Ads SDK. Must complete before any

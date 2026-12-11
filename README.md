@@ -7,7 +7,7 @@ Lectra is a Flutter app for tracking class timetables and attendance. It lets st
 - **Weekly timetable** — define recurring lecture slots per subject (day, start/end time, room) and view them as a weekly grid or a daily timeline.
 - **Attendance tracking** — mark each class occurrence as Present, Absent, or Cancelled; cancelled classes are excluded from attendance percentage calculations.
 - **Per-subject analytics** — attendance stats, history, and a calendar view for each subject, plus a pie-chart breakdown.
-- **Class reminders** — local notifications before a class starts, when it starts, right after it ends, and a follow-up nudge if attendance still hasn't been marked (automatically cancelled once it is).
+- **Class reminders** — a notification 5 minutes before each class, and another 5 minutes after it ends with **Present / Absent / Cancelled** buttons so attendance can be marked straight from the notification, without opening the app.
 - **Dynamic theming** — Material 3 theming with Android 12+ dynamic color support, and a user-selectable light/dark/system theme mode.
 - **In-app OTA updates** — checks GitHub Releases once a day (only when the app is opened) for a newer signed-in-CI APK and prompts the user to install, with live download progress.
 - **Ads** — banner and interstitial ads via Google Mobile Ads, using Google's test ad unit IDs automatically in debug builds.
@@ -79,12 +79,18 @@ Attendance records and timetable entries build on top of these, resolving subjec
 
 ### Notifications
 
-`NotificationService` (in `features/notifications/`) schedules up to four local notifications per class occurrence:
+`NotificationService` (in `features/notifications/`) schedules two local notifications per class occurrence, for the next 14 days:
 
-1. 5 minutes **before** the class starts
-2. 5 minutes **after** it starts
-3. 5 minutes **after** it ends (first attendance nudge)
-4. A **follow-up** a few hours later, cancelled automatically once attendance is marked
+1. 5 minutes **before** the class starts — informational.
+2. 5 minutes **after** it ends — "Did you attend…?" with **Present**, **Absent** and **Cancelled** buttons.
+
+How it fits together:
+
+- **`reminder_planner.dart`** is pure Dart: given the timetable it works out exactly which reminders to schedule (and skips the attendance prompt for any subject/day that's already marked). It's unit-tested in `test/reminder_planner_test.dart`.
+- **`notification_scheduler.dart`** keeps the schedule in sync with subjects and the timetable. `LectraApp` watches it for the life of the app — that watch is what turns reminders on.
+- **Notification buttons** don't open the app. Android runs `reminderActionBackgroundHandler` (`notification_background.dart`) in a separate background isolate, which opens the database itself, records the attendance, cancels any other pending prompt for that subject/day, and shows a brief confirmation. The app refreshes its attendance data when it next comes to the foreground.
+- **Permission** is requested once, after the first frame (Android 13+ shows a system dialog). If notifications are later off, **Settings → Notifications** shows the status and offers *Enable*, which falls back to the system notification settings if Android won't show the dialog again. *Send test reminder* shows a notification with working buttons that records nothing — handy for checking everything is set up.
+- Reminders are exact-to-the-minute when Android allows it, and fall back to a few minutes' slack when the "Alarms & reminders" permission is off.
 
 ### OTA update pipeline
 

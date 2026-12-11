@@ -1,41 +1,44 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:lectra/features/attendance/controller.dart';
 import 'package:lectra/features/notifications/notification_service.dart';
 import 'package:lectra/features/subjects/controller.dart';
-import 'package:lectra/features/subjects/model.dart';
 import 'package:lectra/features/timetable/controller.dart';
 
-/// Keeps scheduled class-reminder notifications in sync with the
-/// live subjects list and timetable.
+/// Keeps the scheduled class reminders in sync with the subjects list
+/// and the weekly timetable.
 ///
-/// This is a plain [Provider] rather than something explicitly
-/// "called" — watching it anywhere in the widget tree (see
-/// [lib/app.dart]) activates it for the app's lifetime, and it
-/// re-runs [NotificationService.syncSchedule] automatically whenever
-/// either dependency changes: adding/editing/deleting a subject,
-/// or adding/editing/removing a weekly class. There's nothing extra
-/// to wire up at each of those call sites — they already refresh
-/// [subjectsControllerProvider] / [timetableControllerProvider], and
-/// this provider reacts to that.
+/// This provider only does anything while something is *watching* it.
+/// `LectraApp` (lib/app.dart) watches it for the whole life of the
+/// app — that watch is what activates class reminders. (An earlier
+/// version of the app never watched it, so no reminder was ever
+/// scheduled.)
+///
+/// It re-runs automatically when a subject or the timetable changes,
+/// and can be forced to re-run with
+/// `ref.invalidate(notificationSchedulerProvider)` — done after the
+/// user grants notification permission and when the queue goes stale.
 final notificationSchedulerProvider = Provider<void>((ref) {
-  final subjectsAsync = ref.watch(subjectsControllerProvider);
-  final entriesAsync = ref.watch(timetableControllerProvider);
-
-  final subjects = subjectsAsync.valueOrNull;
-  final entries = entriesAsync.valueOrNull;
+  final subjects = ref.watch(subjectsControllerProvider).valueOrNull;
+  final entries = ref.watch(timetableControllerProvider).valueOrNull;
   if (subjects == null || entries == null) return;
 
-  final subjectsById = <int, SubjectItem>{
-    for (final s in subjects) s.id: s,
+  final attendance = ref.read(attendanceRepositoryProvider);
+  final subjectNames = <int, String>{
+    for (final s in subjects) s.id: s.displayName,
   };
 
-  // Fire-and-forget: a sync failure shouldn't block app startup or
-  // navigation, so this intentionally isn't awaited here. Failures
-  // are still reported via NotificationService.logNotificationError,
-  // which (unlike a previous version of that method) logs in release
-  // builds too rather than only in debug mode — so a permission or
-  // scheduling problem is now visible instead of silently dropping
-  // every reminder.
-  NotificationService.instance
-      .syncSchedule(entries: entries, subjectsById: subjectsById)
-      .catchError(NotificationService.instance.logNotificationError);
+  // Fire and forget: scheduling must never block the UI. Failures are
+  // logged inside the service (and in release builds too).
+  NotificationService.instance.syncSchedule(
+    entries: entries,
+    subjectNames: subjectNames,
+    loadMarkedKeys: () => attendance.markedOccurrenceKeys(since: DateTime.now()),
+  );
+});
+
+/// Current notification permission state, for the Settings screen.
+/// Invalidate it after the user may have changed a permission.
+final notificationPermissionProvider =
+    FutureProvider.autoDispose<ReminderPermissionState>((ref) {
+  return NotificationService.instance.permissionState();
 });
