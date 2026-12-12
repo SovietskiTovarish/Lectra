@@ -37,6 +37,3 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-
-environment:
-  sdk: '>=3.4.0 <3.13.0'
