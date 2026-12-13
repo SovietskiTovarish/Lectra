@@ -1,137 +1,109 @@
 # Lectra
 
-Lectra is a Flutter app for tracking class timetables and attendance. It lets students record their weekly lecture schedule, mark attendance for each occurrence, and see per-subject attendance percentages at a glance — with reminder notifications so nothing gets forgotten.
+**Lectra** is an Android app that helps university students keep track of their class timetable and attendance. Enter your weekly schedule once, mark each class as attended or missed, and always know where you stand in every subject.
+
+<!-- Add screenshots here, e.g.
+<p align="center">
+  <img src="docs/screenshots/dashboard.png" width="240" />
+  <img src="docs/screenshots/subject.png" width="240" />
+  <img src="docs/screenshots/reminders.png" width="240" />
+</p>
+-->
 
 ## Features
 
-- **Weekly timetable** — define recurring lecture slots per subject (day, start/end time, room) and view them as a weekly grid or a daily timeline.
-- **Attendance tracking** — mark each class occurrence as Present, Absent, or Cancelled; cancelled classes are excluded from attendance percentage calculations.
-- **Per-subject analytics** — attendance stats, history, and a calendar view for each subject, plus a pie-chart breakdown.
-- **Class reminders** — a notification 5 minutes before each class, and another 5 minutes after it ends with **Present / Absent / Cancelled** buttons so attendance can be marked straight from the notification, without opening the app.
-- **Dynamic theming** — Material 3 theming with Android 12+ dynamic color support, and a user-selectable light/dark/system theme mode.
-- **In-app OTA updates** — checks GitHub Releases once a day (only when the app is opened) for a newer signed-in-CI APK and prompts the user to install, with live download progress.
-- **Ads** — banner and interstitial ads via Google Mobile Ads, using Google's test ad unit IDs automatically in debug builds.
+- **Weekly timetable.** Add recurring classes for each subject (day, start and end time, room) and view them as a weekly grid or a daily timeline.
+- **Attendance tracking.** Mark every class as *Present*, *Absent* or *Cancelled*. Cancelled classes are left out of your percentage, so they never count against you.
+- **Per-subject insights.** See your attendance percentage, full history, a calendar view and a breakdown chart for each subject.
+- **Attendance target.** Set the percentage you need (75% by default). Lectra tells you how many more classes you can safely miss, or how many in a row you need to attend to get back on track.
+- **Class reminders.** Get a notification 5 minutes before each class starts, and another 5 minutes after it ends.
+- **Mark attendance from the notification.** The after-class reminder has **Present**, **Absent** and **Cancelled** buttons, so you can record attendance without even opening the app.
+- **Looks right on your phone.** Material 3 design, light and dark themes, and dynamic colour on Android 12 and newer.
+- **In-app updates.** Lectra checks this repository's Releases page once a day, when you open the app, and offers to install a newer version.
 
-## Getting Started
+## Install
+
+1. Go to the [**Releases**](https://github.com/SovietskiTovarish/Lectra/releases) page.
+2. Download `app-release.apk` from the latest release.
+3. Open the file on your phone and install it. Android may ask you to allow installs from your browser or file manager the first time.
+
+> **Updating from an older version:** if Android says *"App not installed"*, uninstall the old version first and install the new one. Uninstalling removes the data stored on your phone, so note down anything you need first.
+
+### Permissions
+
+| Permission | Why Lectra asks for it |
+|---|---|
+| Notifications | To send class reminders and the attendance prompt. On Android 13 and newer you will be asked when you first open the app. |
+| Alarms & reminders | So reminders arrive at the exact minute. Without it they may be a few minutes late. |
+| Run at startup | So your reminders are set up again after your phone restarts. |
+| Install unknown apps | Only used by the in-app updater, to install a new version you chose to download. |
+
+If you turn notifications off by mistake, open **Settings → Notifications** in the app. It shows the current status, lets you switch them back on, and has a **Send test reminder** button so you can check everything works.
+
+## Your data
+
+Your subjects, timetable and attendance records are stored in a database **on your own device**. They are not uploaded to any Lectra server, and there are no accounts to create.
+
+## Build from source
+
+You need the [Flutter SDK](https://docs.flutter.dev/get-started/install) (the release builds use **Flutter 3.44.9**) and the Android SDK.
 
 ```bash
+git clone https://github.com/SovietskiTovarish/Lectra.git
+cd Lectra
 flutter pub get
-dart run build_runner build --delete-conflicting-outputs   # generates the Drift database code
 flutter run
 ```
 
-### Configuration checklist before building a release
+The database code (`app_database.g.dart`) is generated by [Drift](https://drift.simonbinder.eu/) and is checked in, so you don't need to generate it to run the app. If you change a table in `lib/core/database/app_database.dart`, regenerate it with:
 
-- **AdMob** — set your real Application ID in `android/app/src/main/AndroidManifest.xml` (`com.google.android.gms.ads.APPLICATION_ID`) and replace the placeholder release ad unit IDs in `lib/features/ads/ad_config.dart`. Debug builds automatically use Google's test ad units, so this only matters for release builds.
-- **OTA updates** — `lib/core/constants/update_constants.dart` points at this repo's GitHub Releases. Update `githubOwner`/`githubRepo` if you fork this project.
-
-## Architecture
-
-The codebase follows a feature-first structure with a small shared `core/` layer, using [Riverpod](https://riverpod.dev/) for state management, [go_router](https://pub.dev/packages/go_router) for navigation, and [Drift](https://drift.simonbinder.eu/) (SQLite) for persistence.
-
-```
-lib/
-├── main.dart                # Entry point — delegates to bootstrap()
-├── bootstrap.dart           # Engine init: notifications, AdMob, runApp
-├── app.dart                 # Root widget: theming, routing, update prompt
-│
-├── core/
-│   ├── database/             # Drift tables & generated database (app_database.dart)
-│   ├── routing/               # go_router configuration
-│   ├── constants/              # App-wide constants (name, routes, update config)
-│   ├── services/                 # Update checking/installing service + controller
-│   ├── theme/                     # Material 3 theme + subject color palette
-│   └── utils/                      # Small shared helpers (e.g. subject lookup)
-│
-├── features/
-│   ├── dashboard/            # Home screen: today's schedule + weekly grid toggle
-│   ├── subjects/              # CRUD for subjects, subject detail, weekly slot editing
-│   ├── timetable/               # Timetable entry model/repository/controller
-│   ├── attendance/               # Attendance status, records, aggregated stats
-│   ├── notifications/             # Local notification scheduling for class reminders
-│   ├── settings/                    # Theme mode and other user preferences
-│   └── ads/                          # AdMob configuration, banner widget, interstitial manager
-│
-└── shared/widgets/                  # Cross-feature widgets (scaffold, pie chart, update dialog)
+```bash
+dart run build_runner build --delete-conflicting-outputs
 ```
 
-Each feature under `features/` generally follows the same internal layering:
-
-| Layer | Responsibility |
-|---|---|
-| `model.dart` | Immutable domain models, decoupled from the Drift-generated classes |
-| `repository.dart` | Data access — reads/writes against the Drift database |
-| `controller.dart` | Riverpod state/business logic exposed to the UI |
-| `screen.dart` / `widgets/` | UI |
-
-### Navigation
-
-`AppRouter` (in `core/routing/app_router.dart`) defines a single `StatefulShellRoute.indexedStack` that hosts the bottom navigation tabs (Dashboard, Subjects, Settings), each with its own navigator so per-tab state survives switching tabs. Add/Edit Subject is a real nested route rather than a dialog, so it participates in the same navigation stack.
-
-### Data model
-
-Persistence is handled by Drift with two core tables defined in `core/database/app_database.dart`:
-
-- **Subjects** — name, optional code/nickname/faculty name, accent color.
-- **WeeklyLectureSlots** — recurring weekly slots (day of week, start/end minutes since midnight), linked to a subject with cascading delete.
-
-Attendance records and timetable entries build on top of these, resolving subject names/colors for display via the domain models in `features/attendance` and `features/timetable`.
-
-### Notifications
-
-`NotificationService` (in `features/notifications/`) schedules two local notifications per class occurrence, for the next 14 days:
-
-1. 5 minutes **before** the class starts — informational.
-2. 5 minutes **after** it ends — "Did you attend…?" with **Present**, **Absent** and **Cancelled** buttons.
-
-How it fits together:
-
-- **`reminder_planner.dart`** is pure Dart: given the timetable it works out exactly which reminders to schedule (and skips the attendance prompt for any subject/day that's already marked). It's unit-tested in `test/reminder_planner_test.dart`.
-- **`notification_scheduler.dart`** keeps the schedule in sync with subjects and the timetable. `LectraApp` watches it for the life of the app — that watch is what turns reminders on.
-- **Notification buttons** don't open the app. Android runs `reminderActionBackgroundHandler` (`notification_background.dart`) in a separate background isolate, which opens the database itself, records the attendance, cancels any other pending prompt for that subject/day, and shows a brief confirmation. The app refreshes its attendance data when it next comes to the foreground.
-- **Permission** is requested once, after the first frame (Android 13+ shows a system dialog). If notifications are later off, **Settings → Notifications** shows the status and offers *Enable*, which falls back to the system notification settings if Android won't show the dialog again. *Send test reminder* shows a notification with working buttons that records nothing — handy for checking everything is set up.
-- Reminders are exact-to-the-minute when Android allows it, and fall back to a few minutes' slack when the "Alarms & reminders" permission is off.
-
-### OTA update pipeline
-
-Lectra is distributed outside the Play Store, so it ships its own lightweight over-the-air update mechanism instead of relying on a store's auto-update:
-
-- **`UpdateController`** checks this repo's GitHub Releases once a day, but only when the app is actually opened — there's no background/periodic checker, since a reminder app is only useful to update while someone's using it.
-- **`UpdateService`** compares the latest release tag against the installed version and finds the attached `.apk` asset.
-- **`UpdateInstaller`** downloads the APK with live progress reporting, verifies the download size matches before proceeding, and hands it to the system installer via `FileProvider`.
-- **`UpdateDialog`** shows the prompt, download progress, and clear next steps if the install can't start (e.g. "Install unknown apps" not yet granted for Lectra).
+Run the tests with `flutter test`.
 
 ### Releases
 
-Every push of a `vX.Y.Z` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds `flutter build apk --release` in CI and publishes it as a GitHub Release with the APK attached — no manual build/upload step required. To ship a new version:
+Pushing a tag that starts with `v` (for example `v0.2.0`) runs the GitHub Actions workflow in `.github/workflows/release.yml`. It builds the APK and attaches it to a new GitHub Release. Keep the tag in step with the `version:` line in `pubspec.yaml`, because the in-app updater compares the two.
 
-```bash
-# bump `version:` in pubspec.yaml first, then:
-git add pubspec.yaml
-git commit -m "Bump version to 0.2.0"
-git push origin main
+## How it's built
 
-git tag v0.2.0
-git push origin v0.2.0
+Lectra is written in [Flutter](https://flutter.dev/) with a feature-first structure and a small shared `core/` layer:
+
+- [Riverpod](https://riverpod.dev/) for state management
+- [go_router](https://pub.dev/packages/go_router) for navigation
+- [Drift](https://drift.simonbinder.eu/) (SQLite) for storage
+- [flutter_local_notifications](https://pub.dev/packages/flutter_local_notifications) for reminders
+
+```
+lib/
+├── main.dart            Entry point
+├── bootstrap.dart       App start-up (notifications, then runApp)
+├── app.dart             Root widget: theme, routing, update prompt
+├── core/                Database, routing, theme, constants, update service
+├── features/
+│   ├── dashboard/       Home screen: today's classes and weekly grid
+│   ├── subjects/        Subjects, subject details, weekly slot editing
+│   ├── timetable/       Timetable entries
+│   ├── attendance/      Attendance records and statistics
+│   ├── notifications/   Class reminders and notification actions
+│   └── settings/        Theme, attendance target, notification status
+└── shared/widgets/      Widgets used across features
 ```
 
-Check the **Actions** tab to watch the build, then **Releases** for the published APK.
+Each feature follows the same layers: `model.dart` (plain data classes), `repository.dart` (database access), `controller.dart` (Riverpod state and logic) and the screens and widgets.
 
-## Tech Stack
+### How the reminders work
 
-| Concern | Package |
-|---|---|
-| State management | `flutter_riverpod` |
-| Routing | `go_router` |
-| Local database | `drift` (SQLite) |
-| Dynamic color | `dynamic_color` |
-| Local notifications | `flutter_local_notifications`, `timezone` |
-| Ads | `google_mobile_ads` |
-| App/version info | `package_info_plus` |
-| Networking | `http` |
-| Paths | `path`, `path_provider` |
-| Update download/install | `open_filex` |
+- `reminder_planner.dart` is plain Dart that works out exactly which notifications to schedule for the next 14 days. It is unit-tested in `test/reminder_planner_test.dart`.
+- `notification_scheduler.dart` keeps the schedule in sync whenever you change a subject or the timetable.
+- The **Present / Absent / Cancelled** buttons don't open the app. Android runs `notification_background.dart` in a background process, which saves the attendance and shows a short confirmation.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please keep new code consistent with the existing feature-first structure (`model` → `repository` → `controller` → `screen`/`widgets`) and run `dart format` before submitting.
+Bug reports and suggestions are welcome. Please open an [issue](https://github.com/SovietskiTovarish/Lectra/issues). When reporting a notification problem, mention your Android version and phone model, because notification behaviour varies a lot between manufacturers.
+
+## License
+
+Released under the [Apache License 2.0](LICENSE).
