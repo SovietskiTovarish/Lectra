@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lectra/core/constants/app_constants.dart';
 import 'package:lectra/features/ads/banner_ad_widget.dart';
+import 'package:lectra/features/notifications/notification_scheduler.dart';
+import 'package:lectra/features/notifications/notification_service.dart';
 import 'package:lectra/features/settings/controller.dart';
 
 /// Application settings and preferences.
@@ -27,6 +29,9 @@ class SettingsScreen extends ConsumerWidget {
           const Divider(height: 1),
           const _SectionHeader('Attendance'),
           _AttendanceTargetTile(target: attendanceTarget),
+          const Divider(height: 1),
+          const _SectionHeader('Notifications'),
+          const _ClassRemindersTile(),
           const Divider(height: 1),
           const _SectionHeader('About'),
           const ListTile(
@@ -161,6 +166,86 @@ class _AttendanceTargetTile extends ConsumerWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Shows whether class reminders can be delivered and lets the user
+/// fix it: re-request permission, open system settings, or send a
+/// test notification to try the attendance buttons.
+class _ClassRemindersTile extends ConsumerWidget {
+  const _ClassRemindersTile();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final permission = ref.watch(notificationPermissionProvider);
+
+    return permission.when(
+      loading: () => const ListTile(
+        leading: Icon(Icons.notifications_outlined),
+        title: Text('Class reminders'),
+        subtitle: Text('Checking…'),
+      ),
+      error: (_, __) => const ListTile(
+        leading: Icon(Icons.notifications_off_outlined),
+        title: Text('Class reminders'),
+        subtitle: Text("Couldn't check notification status."),
+      ),
+      data: (state) {
+        if (!state.notificationsEnabled) {
+          return ListTile(
+            leading: const Icon(Icons.notifications_off_outlined),
+            title: const Text('Class reminders are off'),
+            subtitle: const Text(
+              'Allow notifications to get a reminder 5 minutes before '
+              'each class and an attendance prompt 5 minutes after it ends.',
+            ),
+            trailing: FilledButton.tonal(
+              onPressed: () async {
+                await NotificationService.instance.enableNotifications();
+                ref.invalidate(notificationPermissionProvider);
+                ref.invalidate(notificationSchedulerProvider);
+              },
+              child: const Text('Enable'),
+            ),
+          );
+        }
+
+        return Column(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.notifications_active_outlined),
+              title: const Text('Class reminders are on'),
+              subtitle: Text(
+                state.exactAlarmsAllowed
+                    ? '5 minutes before each class, and 5 minutes after it '
+                        'ends with Present / Absent / Cancelled buttons.'
+                    : 'Reminders may arrive a few minutes late. Allow '
+                        '"Alarms & reminders" for on-time delivery.',
+              ),
+              trailing: state.exactAlarmsAllowed
+                  ? null
+                  : TextButton(
+                      onPressed: () async {
+                        await NotificationService.instance
+                            .requestExactAlarmPermission();
+                        ref.invalidate(notificationPermissionProvider);
+                        ref.invalidate(notificationSchedulerProvider);
+                      },
+                      child: const Text('Allow'),
+                    ),
+            ),
+            ListTile(
+              leading: const Icon(Icons.send_outlined),
+              title: const Text('Send test reminder'),
+              subtitle: const Text(
+                'Try the attendance buttons now. Nothing is recorded.',
+              ),
+              onTap: () => NotificationService.instance.showTestReminder(),
+            ),
+          ],
+        );
+      },
     );
   }
 }

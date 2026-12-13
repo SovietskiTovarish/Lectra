@@ -44,13 +44,13 @@ class AttendanceMarkingController extends Notifier<void> {
     ref.invalidate(subjectAttendanceRecordsProvider(subjectId));
 
     // Whatever the status — present, absent, or cancelled — the user
-    // has now explicitly handled this occurrence, so the "you still
-    // haven't marked attendance" follow-up nudge for it is no longer
-    // needed. This only cancels *this* date's follow-up; the
-    // reminder stays scheduled for every other occurrence.
+    // has now handled this subject for this day, so the "did you
+    // attend?" prompt for it (pending or on screen) is no longer
+    // needed. Only that day's prompt is removed; every other day's
+    // reminders stay scheduled.
     final entries = ref.read(timetableControllerProvider).valueOrNull;
     if (entries != null) {
-      await NotificationService.instance.cancelFollowUpsFor(
+      await NotificationService.instance.cancelAttendancePromptsFor(
         subjectId: subjectId,
         date: date,
         entries: entries,

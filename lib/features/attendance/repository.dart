@@ -1,6 +1,7 @@
 import 'package:drift/drift.dart';
 import 'package:lectra/core/database/app_database.dart';
 import 'package:lectra/features/attendance/model.dart';
+import 'package:lectra/features/notifications/notification_constants.dart';
 
 /// Data access layer for attendance records, backed by [AppDatabase].
 class AttendanceRepository {
@@ -67,6 +68,44 @@ class AttendanceRepository {
             ..where((t) => t.id.equals(existing.id)))
           .write(AttendanceRecordsCompanion(status: Value(status.storageValue)));
     }
+  }
+
+  /// Keys (see [occurrenceKey]) of every subject/day that already has
+  /// an attendance record on or after [since]. Used to avoid asking
+  /// "did you attend?" about a class that has already been marked.
+  Future<Set<String>> markedOccurrenceKeys({required DateTime since}) async {
+    final from = DateTime(since.year, since.month, since.day);
+    final rows = await (_db.select(_db.attendanceRecords)
+          ..where((t) => t.date.isBiggerOrEqualValue(from)))
+        .get();
+    return {for (final row in rows) occurrenceKey(row.subjectId, row.date)};
+  }
+
+  /// The name shown for a subject (nickname if set, else full name),
+  /// or null if it no longer exists. Used by notification actions,
+  /// which run without the app's providers.
+  Future<String?> subjectDisplayName(int subjectId) async {
+    final row = await (_db.select(_db.subjects)
+          ..where((t) => t.id.equals(subjectId)))
+        .getSingleOrNull();
+    if (row == null) return null;
+    final nickname = row.nickname?.trim();
+    if (nickname != null && nickname.isNotEmpty) return nickname;
+    return row.name;
+  }
+
+  /// Ids of the weekly lecture slots of [subjectId] that fall on
+  /// [weekday] (Monday = 1 ... Sunday = 7).
+  Future<List<int>> lectureSlotIdsFor({
+    required int subjectId,
+    required int weekday,
+  }) async {
+    final rows = await (_db.select(_db.weeklyLectureSlots)
+          ..where(
+            (t) => t.subjectId.equals(subjectId) & t.dayOfWeek.equals(weekday),
+          ))
+        .get();
+    return [for (final row in rows) row.id];
   }
 
   AttendanceRecordItem _toItem(AttendanceRecord row) {

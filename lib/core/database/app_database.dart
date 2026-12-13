@@ -156,7 +156,16 @@ class AppDatabase extends _$AppDatabase {
         p.join(directory.path, 'lectra.sqlite'),
       );
 
-      return NativeDatabase.createInBackground(file);
+      return NativeDatabase.createInBackground(
+        file,
+        // Notification action buttons write attendance from a second,
+        // headless isolate (see notification_background.dart). Waiting
+        // a few seconds for the lock instead of failing immediately
+        // means the two connections can never collide on a write.
+        setup: (rawDb) {
+          rawDb.execute('PRAGMA busy_timeout = 5000;');
+        },
+      );
     });
   }
 }
